@@ -1,0 +1,145 @@
+import json
+import os
+import re
+import streamlit as st
+from dotenv import load_dotenv
+from groq import Groq
+
+load_dotenv()
+
+st.set_page_config(page_title="AI Quiz Generator", page_icon="📝", layout="centered")
+st.title("AI Quiz Generator")
+st.caption("Generate and take multiple-choice quizzes powered by Groq.")
+
+# Sidebar configuration
+with st.sidebar:
+    st.header("Settings")
+    api_key = os.getenv("GROQ_API_KEY", "").strip()
+    if not api_key:
+        api_key = st.text_input("Groq API Key", type="password", placeholder="gsk_...")
+
+    model = st.selectbox(
+        "Model (Free tier rate limits apply)",
+        options=[
+            "openai/gpt-oss-20b",
+            "qwen/qwen3.8-27b",
+            "openai/gpt-oss-120b",
+        ],
+        index=0,
+    )
+
+# Quiz input form
+with st.form("quiz_form"):
+    topic = st.text_input("Topic or Title", placeholder="e.g., Python Lists & Dictionaries")
+    notes = st.text_area(
+        "Optional Study Notes / Source Text",
+        height=120,
+        placeholder="Paste lecture notes or leave blank to generate from the topic alone.",
+    )
+    col1, col2 = st.columns(2)
+    with col1:
+        difficulty = st.selectbox("Difficulty", ["Easy", "Medium", "Hard"], index=1)
+    with col2:
+        num_questions = st.slider("Number of Questions", min_value=3, max_value=15, value=5)
+
+    submitted = st.form_submit_button("Generate Quiz", type="primary")
+
+
+def extract_json(text: str) -> dict:
+    """Parse JSON safely even if wrapped in markdown fences."""
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip(), flags=re.MULTILINE)
+    return json.loads(cleaned)
+
+
+def generate_quiz(client: Groq, model_name: str, topic_text: str, notes_text: str, level: str, count: int) -> list[dict]:
+    source_block = f"\nSource notes:\n{notes_text.strip()}" if notes_text.strip() else ""
+    prompt = (
+        f"Create {count} {level.lower()} multiple-choice quiz questions about: {topic_text}.{source_block}\n"
+        "Return ONLY valid JSON matching this exact schema:\n"
+        '{"questions": [{"question": "...", "options": ["A) ...", "B) ...", "C) ...", "D) ..."], '
+        '"answer_index": 0, "explanation": "..."}]}'
+    )
+
+    response = client.chat.completions.create(
+        model=model_name,
+        temperature=0.4,
+        messages=[
+            {
+                "role": "system",
+                "content": "You are a precise quiz generator. Output strictly valid JSON with no extra commentary.",
+            },
+            {"role": "user", "content": prompt},
+        ],
+    )
+
+    content = response.choices[0].message.content or ""
+    data = extract_json(content)
+    questions = data.get("questions", [])
+    if not isinstance(questions, list) or not questions:
+        raise ValueError("Model returned an empty or malformed question list.")
+    return questions
+
+
+if submitted:
+    if not api_key:
+        st.error("Please provide a GROQ_API_KEY in your environment or sidebar.")
+    elif not topic.strip():
+        st.error("Please enter a quiz topic.")
+    else:
+        with st.spinner("Generating your quiz..."):
+            try:
+                client = Groq(api_key=api_key)
+                st.session_state["quiz_questions"] = generate_quiz(
+                    client=client,
+                    model_name=model,
+                    topic_text=topic.strip(),
+                    notes_text=notes,
+                    level=difficulty,
+                    count=num_questions,
+                )
+                st.session_state["quiz_submitted"] = False
+            except Exception as exc:
+                st.error(f"Could not generate quiz: {exc}")
+
+# Interactive quiz rendering
+questions = st.session_state.get("quiz_questions")
+if questions:
+    st.divider()
+    st.subheader("Take the Quiz")
+
+    user_answers = {}
+    for idx, q in enumerate(questions):
+        options = q.get("options", [])
+        choice = st.radio(
+            f"Q{idx + 1}. {q.get('question', '')}",
+            options=options,
+            key=f"q_{idx}",
+            index=None,
+        )
+        user_answers[idx] = choice
+
+    if st.button("Submit Answers"):
+        st.session_state["quiz_submitted"] = True
+
+    if st.session_state.get("quiz_submitted"):
+        score = 0
+        st.divider()
+        st.subheader("Results")
+
+        for idx, q in enumerate(questions):
+            options = q.get("options", [])
+            correct_idx = q.get("answer_index", 0)
+            correct_option = options[correct_idx] if 0 <= correct_idx < len(options) else ""
+            chosen = user_answers.get(idx)
+
+            if chosen == correct_option:
+                score += 1
+                st.success(f"Q{idx + 1}: Correct ({correct_option})")
+            else:
+                st.error(f"Q{idx + 1}: Your answer: {chosen or 'None'} | Correct: {correct_option}")
+
+            explanation = q.get("explanation")
+            if explanation:
+                st.caption(f"Explanation: {explanation}")
+
+        st.metric("Final Score", f"{score} / {len(questions)}")
